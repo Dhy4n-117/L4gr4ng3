@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 
 import httpx
 
+from broker.db import Database
 from broker.mcp_server import DEFAULT_MCP_HOST, DEFAULT_MCP_PORT, DEFAULT_MCP_PATH
-from broker.models import TaskRecord
+from broker.models import DecisionAuthor, TaskRecord, TaskStatus, WorkReport
 
 logger = logging.getLogger(__name__)
 
@@ -90,3 +92,85 @@ def verify_mcp_server_reachable(
             resolved_port,
             detail=str(exc),
         ) from exc
+
+
+_ERROR_LINE_RE = re.compile(
+    r"(FAILED\b|ERROR\b|AssertionError|Exception:|Traceback|ModuleNotFoundError|"
+    r"ImportError|SyntaxError|TypeError|ValueError|RuntimeError|AttributeError)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_text(value: str) -> str:
+    return " ".join(value.strip().lower().split())
+
+
+def extract_error_signature(report: WorkReport) -> str:
+    """Compute a normalized error/blocker fingerprint for duplicate-loop detection.
+
+    Prefers explicit `blockers`; falls back to matching error lines from `test_output_tail`.
+    Returns an empty string when no blocker or test error is present.
+    """
+    if report.blockers and report.blockers.strip():
+        return f"blocker:{_normalize_text(report.blockers)}"
+
+    if report.test_output_tail and report.test_output_tail.strip():
+        error_lines = [
+            _normalize_text(line)
+            for line in report.test_output_tail.splitlines()
+            if _ERROR_LINE_RE.search(line)
+        ]
+        if error_lines:
+            # Keep the last 3 error lines so minor noise above doesn't mask identical failures
+            return "test_error:" + " | ".join(error_lines[-3:])
+
+    return ""
+
+
+def detect_duplicate_blocker(db: Database, task_id: str) -> str | None:
+    """Return the repeated signature if two consecutive work reports share the same error.
+
+    Ignores historical duplicates if a human decision was logged after the latest report
+    (so resuming with human guidance gets a fresh attempt).
+    """
+    recent = db.get_recent_work_reports(task_id, limit=2)
+    if len(recent) < 2:
+        return None
+
+    latest, previous = recent[0], recent[1]
+    sig_latest = extract_error_signature(latest)
+    sig_previous = extract_error_signature(previous)
+    if not sig_latest or sig_latest != sig_previous:
+        return None
+
+    # Allow a fresh pass if human feedback was recorded after the latest work report
+    decisions = db.get_decisions(task_id)
+    for decision in reversed(decisions):
+        if (
+            decision.author == DecisionAuthor.HUMAN
+            and decision.created_at > latest.created_at
+        ):
+            return None
+
+    return sig_latest
+
+
+def is_quota_exhausted(task: TaskRecord) -> bool:
+    """Return True when the task has reached or exceeded its automated iteration cap."""
+    return task.iteration >= task.max_iterations
+
+
+def pause_for_human(
+    db: Database,
+    task_id: str,
+    reason: str,
+    author: DecisionAuthor = DecisionAuthor.PLANNER,
+) -> TaskRecord:
+    """Transition a task cleanly into PAUSED_FOR_HUMAN and log the pause reason."""
+    return db.update_task_status(
+        task_id=task_id,
+        new_status=TaskStatus.PAUSED_FOR_HUMAN,
+        reason=reason,
+        author=author,
+    )
+

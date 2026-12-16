@@ -347,6 +347,27 @@ class Database:
             ).fetchone()
             return self._row_to_task(updated)
 
+    def extend_max_iterations(self, task_id: str, additional: int = 1) -> TaskRecord:
+        """Increase a task's max_iterations ceiling by `additional` (used on human resume)."""
+        if additional < 1:
+            raise ValueError("additional iterations must be at least 1.")
+        with self._connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                raise TaskNotFoundError(task_id)
+
+            now = utc_now_iso()
+            conn.execute(
+                "UPDATE tasks SET max_iterations = max_iterations + ?, updated_at = ? WHERE id = ?",
+                (additional, now, task_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            return self._row_to_task(updated)
+
     def add_work_report(
         self,
         task_id: str,
