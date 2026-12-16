@@ -1,5 +1,6 @@
 """Lagrange MCP context broker package."""
 
+from broker.db import Database, TaskNotFoundError
 from broker.models import (
     ALLOWED_TRANSITIONS,
     TERMINAL_STATUSES,
@@ -18,11 +19,13 @@ from broker.models import (
 __all__ = [
     "ALLOWED_TRANSITIONS",
     "TERMINAL_STATUSES",
+    "Database",
     "DecisionAuthor",
     "DecisionRecord",
     "InvalidStateTransitionError",
     "PlannerAction",
     "PlannerOutput",
+    "TaskNotFoundError",
     "TaskRecord",
     "TaskStatus",
     "WorkReport",
