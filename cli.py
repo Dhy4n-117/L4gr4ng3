@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 
 from broker.db import Database, TaskNotFoundError, get_default_db_path
 from broker.mcp_server import DEFAULT_MCP_HOST, DEFAULT_MCP_PORT, DEFAULT_MCP_PATH, run_server
-from broker.models import TaskStatus
+from broker.models import DecisionAuthor, InvalidStateTransitionError, TaskStatus
 from orchestrator.loop import (
     MCPServerUnreachableError,
     resolve_mcp_endpoint,
@@ -231,6 +231,87 @@ def status(
                 typer.echo(f"    {line}")
     else:
         typer.echo("Latest Work Report: (none yet)")
+
+
+@app.command()
+def resume(
+    task_id: str = typer.Argument(..., help="UUID of a paused task to resume."),
+    feedback: str = typer.Option(
+        ...,
+        "--feedback",
+        help="Human guidance injected as a decision before re-entering PLANNING.",
+    ),
+    extra_iter: int = typer.Option(
+        0,
+        "--extra-iter",
+        min=0,
+        help=(
+            "Additional iterations to add to max_iterations "
+            "(defaults to +1 automatically if the task paused at its iteration cap)."
+        ),
+    ),
+    host: Optional[str] = typer.Option(None, "--host", help="Local MCP server host."),
+    port: Optional[int] = typer.Option(None, "--port", help="Local MCP server port."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to SQLite database file."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Inject human feedback as a decision, reset status to PLANNING, and resume the loop."""
+    _configure_logging(verbose)
+    database = _open_db(db)
+
+    try:
+        task = database.get_task(task_id)
+    except TaskNotFoundError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if task.status != TaskStatus.PAUSED_FOR_HUMAN:
+        typer.echo(
+            f"Error: Task {task.id} is in state {task.status.value}; "
+            "only PAUSED_FOR_HUMAN tasks can be resumed.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    if not feedback.strip():
+        typer.echo("Error: --feedback cannot be empty.", err=True)
+        raise typer.Exit(code=1)
+
+    database.log_decision(task.id, DecisionAuthor.HUMAN, feedback.strip())
+
+    grant = extra_iter if extra_iter > 0 else (1 if task.iteration >= task.max_iterations else 0)
+    if grant > 0:
+        task = database.extend_max_iterations(task.id, additional=grant)
+        typer.echo(
+            f"Extended max_iterations for task {task.id} to {task.max_iterations}."
+        )
+
+    try:
+        database.update_task_status(
+            task.id,
+            TaskStatus.PLANNING,
+            reason="Resumed by human with guidance.",
+            author=DecisionAuthor.HUMAN,
+        )
+    except InvalidStateTransitionError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Resuming task {task.id} in PLANNING...")
+    try:
+        result = run_task_loop(
+            task_id=task.id,
+            db=database,
+            mcp_host=host,
+            mcp_port=port,
+            output_fn=typer.echo,
+        )
+    except (MCPServerUnreachableError, PlannerError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if result.task.status == TaskStatus.FAILED:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
