@@ -9,9 +9,15 @@ from typing import Optional
 import typer
 from dotenv import load_dotenv
 
-from broker.db import Database, get_default_db_path
+from broker.db import Database, TaskNotFoundError, get_default_db_path
 from broker.mcp_server import DEFAULT_MCP_HOST, DEFAULT_MCP_PORT, DEFAULT_MCP_PATH, run_server
-from orchestrator.loop import resolve_mcp_endpoint
+from broker.models import TaskStatus
+from orchestrator.loop import (
+    MCPServerUnreachableError,
+    resolve_mcp_endpoint,
+    run_task_loop,
+)
+from orchestrator.planner import PlannerError
 
 load_dotenv()
 
@@ -64,6 +70,167 @@ def server(
         f"(db: {db_file})"
     )
     run_server(host=resolved_host, port=resolved_port, db_path=db_file)
+
+
+@app.command()
+def start(
+    repo: Path = typer.Option(
+        ...,
+        "--repo",
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Target repository directory for headless Antigravity execution.",
+    ),
+    goal: str = typer.Option(
+        ...,
+        "--goal",
+        help="High-level engineering goal for the Planner -> Coder loop.",
+    ),
+    max_iter: int = typer.Option(
+        3,
+        "--max-iter",
+        min=1,
+        help="Hard automated iteration cap before pausing for human review.",
+    ),
+    constraint: Optional[list[str]] = typer.Option(
+        None,
+        "--constraint",
+        help="Optional constraint to enforce (repeatable).",
+    ),
+    criteria: Optional[list[str]] = typer.Option(
+        None,
+        "--criteria",
+        help="Optional acceptance criterion (repeatable).",
+    ),
+    host: Optional[str] = typer.Option(None, "--host", help="Local MCP server host."),
+    port: Optional[int] = typer.Option(None, "--port", help="Local MCP server port."),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to SQLite database file."),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable debug logging."),
+) -> None:
+    """Create a new task and run the continuous Gemini <-> Antigravity loop."""
+    _configure_logging(verbose)
+    database = _open_db(db)
+    task = database.create_task(
+        repo_path=str(repo),
+        goal=goal,
+        constraints=constraint or [],
+        acceptance_criteria=criteria or [],
+        max_iterations=max_iter,
+    )
+    typer.echo(f"Created task {task.id} (repo: {task.repo_path}, max_iter: {task.max_iterations})")
+
+    try:
+        result = run_task_loop(
+            task_id=task.id,
+            db=database,
+            mcp_host=host,
+            mcp_port=port,
+            output_fn=typer.echo,
+        )
+    except (MCPServerUnreachableError, PlannerError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if result.task.status == TaskStatus.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def status(
+    task_id: Optional[str] = typer.Argument(
+        None,
+        help="Task UUID to inspect. Omit to list recent tasks.",
+    ),
+    filter_status: Optional[str] = typer.Option(
+        None,
+        "--status",
+        help="Filter listed tasks by status (only used when task_id is omitted).",
+    ),
+    limit: int = typer.Option(
+        10,
+        "--limit",
+        min=1,
+        help="Maximum number of recent tasks to display when task_id is omitted.",
+    ),
+    db: Optional[Path] = typer.Option(None, "--db", help="Path to SQLite database file."),
+) -> None:
+    """Display task state, iteration count, and latest work report."""
+    database = _open_db(db)
+
+    if task_id is None:
+        try:
+            status_enum = TaskStatus(filter_status) if filter_status else None
+        except ValueError as exc:
+            typer.echo(f"Invalid status filter '{filter_status}': {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        tasks = database.list_tasks(status=status_enum, limit=limit)
+        if not tasks:
+            typer.echo("No tasks found.")
+            return
+
+        typer.echo(f"{'TASK ID':<38} {'STATUS':<18} {'ITER':<7} GOAL")
+        typer.echo("-" * 92)
+        for item in tasks:
+            iter_col = f"{item.iteration}/{item.max_iterations}"
+            goal_preview = item.goal if len(item.goal) <= 48 else item.goal[:45] + "..."
+            typer.echo(f"{item.id:<38} {item.status.value:<18} {iter_col:<7} {goal_preview}")
+        return
+
+    try:
+        task = database.get_task(task_id)
+    except TaskNotFoundError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    decisions = database.get_decisions(task.id, limit=5)
+    latest_report = database.get_latest_work_report(task.id)
+
+    typer.echo(f"Task ID    : {task.id}")
+    typer.echo(f"Status     : {task.status.value}")
+    typer.echo(f"Iteration  : {task.iteration} / {task.max_iterations}")
+    typer.echo(f"Repo Path  : {task.repo_path}")
+    typer.echo(f"Goal       : {task.goal}")
+    typer.echo(f"Updated At : {task.updated_at}")
+
+    if task.constraints:
+        typer.echo("Constraints:")
+        for item in task.constraints:
+            typer.echo(f"  - {item}")
+
+    if task.acceptance_criteria:
+        typer.echo("Acceptance Criteria:")
+        for item in task.acceptance_criteria:
+            typer.echo(f"  - {item}")
+
+    if task.current_instruction:
+        typer.echo(f"Current Instruction:\n  {task.current_instruction}")
+
+    if decisions:
+        typer.echo("Recent Decisions:")
+        for decision in decisions:
+            typer.echo(f"  - [{decision.author.value}] {decision.note}")
+
+    if latest_report is not None:
+        typer.echo("")
+        typer.echo(f"Latest Work Report (iteration {latest_report.iteration}):")
+        typer.echo(f"  Summary : {latest_report.summary}")
+        files = ", ".join(latest_report.files_changed) if latest_report.files_changed else "(none)"
+        typer.echo(f"  Files   : {files}")
+        if latest_report.git_diff_stat:
+            typer.echo("  Git Diff Stat:")
+            for line in latest_report.git_diff_stat.splitlines():
+                typer.echo(f"    {line}")
+        if latest_report.blockers:
+            typer.echo(f"  Blockers: {latest_report.blockers}")
+        if latest_report.test_output_tail:
+            typer.echo("  Test Output Tail:")
+            for line in latest_report.test_output_tail.splitlines():
+                typer.echo(f"    {line}")
+    else:
+        typer.echo("Latest Work Report: (none yet)")
 
 
 if __name__ == "__main__":
