@@ -351,3 +351,90 @@ def _step_reviewing(
     return pause_for_human(db, task.id, reason), reason
 
 
+_STOP_STATUSES: frozenset[TaskStatus] = frozenset(
+    {TaskStatus.DONE, TaskStatus.PAUSED_FOR_HUMAN, TaskStatus.FAILED}
+)
+
+
+def run_task_loop(
+    task_id: str,
+    db: Database | None = None,
+    planner: GeminiPlanner | None = None,
+    runner_fn: AgyRunnerCallable = run_agy,
+    mcp_host: str | None = None,
+    mcp_port: int | None = None,
+    health_check_fn: Callable[[str | None, int | None], bool] | None = None,
+    output_fn: Callable[[str], None] = print,
+) -> LoopResult:
+    """Run the continuous Lagrange Planner <-> Antigravity state machine for `task_id`.
+
+    Verifies local MCP server reachability first, then advances the task until it
+    reaches DONE, PAUSED_FOR_HUMAN, or FAILED while enforcing hard iteration quota
+    and duplicate-error loop-breaking guardrails.
+    """
+    checker = health_check_fn or verify_mcp_server_reachable
+    checker(mcp_host, mcp_port)
+
+    database = db if db is not None else Database()
+    active_planner = planner
+
+    def _get_planner() -> GeminiPlanner:
+        nonlocal active_planner
+        if active_planner is None:
+            active_planner = GeminiPlanner()
+        return active_planner
+
+    task = database.get_task(task_id)
+    pause_reason = ""
+
+    while task.status not in _STOP_STATUSES:
+        # 1. Hard quota cap before starting another planning/coding round
+        if task.status in (TaskStatus.PLANNING, TaskStatus.CODING) and is_quota_exhausted(task):
+            pause_reason = MAX_ITERATIONS_REASON
+            task = pause_for_human(database, task.id, pause_reason)
+            break
+
+        # 2. Duplicate blocker/error detection across consecutive work reports
+        dup_signature = detect_duplicate_blocker(database, task.id)
+        if dup_signature is not None:
+            pause_reason = (
+                "Duplicate error signature detected across consecutive work reports "
+                f"({dup_signature}) - pausing to prevent an infinite agent loop."
+            )
+            task = pause_for_human(database, task.id, pause_reason)
+            break
+
+        logger.info(
+            "Lagrange step: task=%s status=%s iteration=%d/%d",
+            task.id,
+            task.status.value,
+            task.iteration,
+            task.max_iterations,
+        )
+
+        if task.status == TaskStatus.PLANNING:
+            task, pause_reason = _step_planning(database, task, _get_planner())
+        elif task.status == TaskStatus.CODING:
+            task, pause_reason = _step_coding(database, task, runner_fn=runner_fn)
+        elif task.status == TaskStatus.REVIEWING:
+            task, pause_reason = _step_reviewing(database, task, _get_planner())
+        else:
+            break
+
+    if task.status == TaskStatus.PAUSED_FOR_HUMAN:
+        resolved_reason = pause_reason or "Task is paused for human review."
+        summary = format_pause_summary(database, task, resolved_reason)
+        output_fn(summary)
+        return LoopResult(task=task, pause_reason=resolved_reason, summary=summary)
+
+    if task.status == TaskStatus.DONE:
+        summary = f"Task {task.id} completed cleanly in {task.iteration} iteration(s)."
+        output_fn(summary)
+        return LoopResult(task=task, summary=summary)
+
+    summary = f"Task {task.id} ended in state {task.status.value}."
+    output_fn(summary)
+    return LoopResult(task=task, pause_reason=pause_reason, summary=summary)
+
+
+

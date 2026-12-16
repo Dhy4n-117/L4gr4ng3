@@ -8,6 +8,17 @@ from orchestrator.agy_runner import (
     ensure_work_report,
     run_agy,
 )
+from orchestrator.loop import (
+    MAX_ITERATIONS_REASON,
+    LoopResult,
+    MCPServerUnreachableError,
+    detect_duplicate_blocker,
+    extract_error_signature,
+    format_pause_summary,
+    is_quota_exhausted,
+    run_task_loop,
+    verify_mcp_server_reachable,
+)
 from orchestrator.planner import (
     DEFAULT_GEMINI_MODEL,
     GeminiPlanner,
@@ -22,10 +33,19 @@ __all__ = [
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_MCP_SERVER_NAME",
     "GeminiPlanner",
+    "LoopResult",
+    "MAX_ITERATIONS_REASON",
+    "MCPServerUnreachableError",
     "PlannerError",
     "PlannerRateLimitError",
     "build_agy_prompt",
     "build_planner_prompt",
+    "detect_duplicate_blocker",
     "ensure_work_report",
+    "extract_error_signature",
+    "format_pause_summary",
+    "is_quota_exhausted",
     "run_agy",
+    "run_task_loop",
+    "verify_mcp_server_reachable",
 ]
