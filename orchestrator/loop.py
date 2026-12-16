@@ -6,12 +6,21 @@ import logging
 import os
 import re
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 
 from broker.db import Database
 from broker.mcp_server import DEFAULT_MCP_HOST, DEFAULT_MCP_PORT, DEFAULT_MCP_PATH
-from broker.models import DecisionAuthor, TaskRecord, TaskStatus, WorkReport
+from broker.models import (
+    DecisionAuthor,
+    PlannerAction,
+    TaskRecord,
+    TaskStatus,
+    WorkReport,
+)
+from orchestrator.agy_runner import AgyRunResult, ensure_work_report, run_agy
+from orchestrator.planner import GeminiPlanner, PlannerRateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -173,4 +182,172 @@ def pause_for_human(
         reason=reason,
         author=author,
     )
+
+
+def format_pause_summary(
+    db: Database,
+    task: TaskRecord,
+    reason: str,
+) -> str:
+    """Render a concise plain-text status summary whenever the loop pauses for human review."""
+    latest = db.get_latest_work_report(task.id)
+    lines = [
+        "=== Lagrange Paused For Human Review ===",
+        f"Task ID   : {task.id}",
+        f"Status    : {task.status.value}",
+        f"Iteration : {task.iteration} / {task.max_iterations}",
+        f"Goal      : {task.goal}",
+        f"Reason    : {reason}",
+    ]
+    if latest is not None:
+        lines.append(f"Last Report (iter {latest.iteration}): {latest.summary}")
+        if latest.blockers:
+            lines.append(f"Blockers  : {latest.blockers}")
+    lines.append(
+        f'Resume    : python cli.py resume {task.id} --feedback "<your guidance>"'
+    )
+    return "\n".join(lines)
+
+
+AgyRunnerCallable = Callable[..., AgyRunResult]
+
+
+def _step_planning(
+    db: Database,
+    task: TaskRecord,
+    planner: GeminiPlanner,
+) -> tuple[TaskRecord, str]:
+    """Execute one PLANNING step: ask Gemini for the initial coding instruction."""
+    decisions = db.get_decisions(task.id, limit=5)
+    try:
+        plan = planner.plan(task=task, recent_decisions=decisions, latest_report=None)
+    except PlannerRateLimitError as exc:
+        reason = str(exc)
+        return pause_for_human(db, task.id, reason), reason
+
+    if plan.rationale.strip():
+        db.log_decision(task.id, DecisionAuthor.PLANNER, plan.rationale.strip())
+
+    if plan.action == PlannerAction.CONTINUE:
+        if not plan.next_instruction.strip():
+            reason = "Planner returned CONTINUE with an empty coding instruction."
+            return pause_for_human(db, task.id, reason), reason
+        db.update_task_instruction(
+            task.id,
+            plan.next_instruction.strip(),
+            new_constraints=plan.new_constraints,
+        )
+        updated = db.update_task_status(task.id, TaskStatus.CODING)
+        return updated, ""
+
+    if plan.action == PlannerAction.PAUSE_FOR_HUMAN:
+        if plan.new_constraints:
+            db.update_task_instruction(
+                task.id,
+                task.current_instruction,
+                new_constraints=plan.new_constraints,
+            )
+        reason = plan.rationale.strip() or "Planner requested human input before coding."
+        return pause_for_human(db, task.id, reason), reason
+
+    reason = (
+        "Planner returned APPROVE during PLANNING before any coding verification ran."
+    )
+    return pause_for_human(db, task.id, reason), reason
+
+
+def _step_coding(
+    db: Database,
+    task: TaskRecord,
+    runner_fn: AgyRunnerCallable = run_agy,
+) -> tuple[TaskRecord, str]:
+    """Execute one CODING step: increment iteration, invoke agy, ensure work report."""
+    task = db.increment_iteration(task.id)
+    run_result = runner_fn(repo_path=task.repo_path, task_id=task.id)
+
+    report = ensure_work_report(
+        db=db,
+        task_id=task.id,
+        expected_iteration=task.iteration,
+        run_result=run_result,
+    )
+    if report is None:
+        reason = (
+            run_result.error_message
+            or "Headless agy run failed without submitting a work report."
+        )
+        return pause_for_human(db, task.id, reason, author=DecisionAuthor.CODER), reason
+
+    refreshed = db.get_task(task.id)
+    if refreshed.status == TaskStatus.CODING:
+        refreshed = db.update_task_status(
+            task.id,
+            TaskStatus.REVIEWING,
+            author=DecisionAuthor.CODER,
+        )
+    return refreshed, ""
+
+
+def _step_reviewing(
+    db: Database,
+    task: TaskRecord,
+    planner: GeminiPlanner,
+) -> tuple[TaskRecord, str]:
+    """Execute one REVIEWING step: ask Gemini to review the latest work report."""
+    latest_report = db.get_latest_work_report(task.id)
+    if latest_report is None:
+        reason = "Task entered REVIEWING with no recorded work report."
+        return pause_for_human(db, task.id, reason), reason
+
+    decisions = db.get_decisions(task.id, limit=5)
+    try:
+        plan = planner.plan(
+            task=task,
+            recent_decisions=decisions,
+            latest_report=latest_report,
+        )
+    except PlannerRateLimitError as exc:
+        reason = str(exc)
+        return pause_for_human(db, task.id, reason), reason
+
+    if plan.rationale.strip():
+        db.log_decision(task.id, DecisionAuthor.PLANNER, plan.rationale.strip())
+
+    if plan.action == PlannerAction.APPROVE:
+        if plan.new_constraints:
+            db.update_task_instruction(
+                task.id,
+                task.current_instruction,
+                new_constraints=plan.new_constraints,
+            )
+        updated = db.update_task_status(
+            task.id,
+            TaskStatus.DONE,
+            reason=plan.rationale.strip() or "Approved by Gemini Planner.",
+        )
+        return updated, ""
+
+    if plan.action == PlannerAction.CONTINUE:
+        if not plan.next_instruction.strip():
+            reason = "Planner returned CONTINUE with an empty follow-up instruction."
+            return pause_for_human(db, task.id, reason), reason
+        db.update_task_instruction(
+            task.id,
+            plan.next_instruction.strip(),
+            new_constraints=plan.new_constraints,
+        )
+        if is_quota_exhausted(task):
+            return pause_for_human(db, task.id, MAX_ITERATIONS_REASON), MAX_ITERATIONS_REASON
+        updated = db.update_task_status(task.id, TaskStatus.CODING)
+        return updated, ""
+
+    if plan.new_constraints:
+        db.update_task_instruction(
+            task.id,
+            task.current_instruction,
+            new_constraints=plan.new_constraints,
+        )
+    reason = plan.rationale.strip() or "Planner paused task for human review."
+    return pause_for_human(db, task.id, reason), reason
+
 
