@@ -206,3 +206,107 @@ def test_planner_rejects_invalid_json_payload(tmp_path: Path) -> None:
 
     with pytest.raises(PlannerError, match="schema validation"):
         planner.plan(task=task, recent_decisions=[])
+
+
+# ---------------------------------------------------------------------------
+# Headless agy runner tests (subprocess handling & fallback report safety)
+# ---------------------------------------------------------------------------
+
+
+def test_run_agy_handles_missing_binary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("orchestrator.agy_runner.shutil.which", lambda _name: None)
+
+    def _raise_missing(*_args: Any, **_kwargs: Any) -> Any:
+        raise FileNotFoundError("agy not found")
+
+    monkeypatch.setattr("orchestrator.agy_runner.subprocess.run", _raise_missing)
+
+    result = run_agy(repo_path=str(tmp_path), task_id="task-123")
+    assert result.success is False
+    assert result.error_type == "binary_not_found"
+    assert "not found" in result.error_message
+
+
+def test_run_agy_handles_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("orchestrator.agy_runner.shutil.which", lambda _name: "agy")
+
+    def _raise_timeout(*_args: Any, **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(
+            cmd=["agy"], timeout=5, output="partial out", stderr="timed out"
+        )
+
+    monkeypatch.setattr("orchestrator.agy_runner.subprocess.run", _raise_timeout)
+
+    result = run_agy(repo_path=str(tmp_path), task_id="task-123", timeout_seconds=5)
+    assert result.success is False
+    assert result.error_type == "timeout"
+    assert "5s" in result.error_message
+    assert result.stdout == "partial out"
+    assert result.stderr == "timed out"
+
+
+def test_run_agy_handles_nonzero_exit_and_separates_streams(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("orchestrator.agy_runner.shutil.which", lambda _name: "agy")
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[0] == "agy"
+        assert cmd[1] == "-p"
+        assert "--output-format" in cmd and "json" in cmd
+        assert kwargs["cwd"] == str(tmp_path)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=2,
+            stdout='{"status": "error"}',
+            stderr="permission denied for tool",
+        )
+
+    monkeypatch.setattr("orchestrator.agy_runner.subprocess.run", _fake_run)
+
+    result = run_agy(repo_path=str(tmp_path), task_id="task-456")
+    assert result.success is False
+    assert result.error_type == "nonzero_exit"
+    assert result.returncode == 2
+    assert result.stderr == "permission denied for tool"
+    assert result.parsed_json == {"status": "error"}
+
+
+def test_ensure_work_report_records_fallback_when_agy_forgets_mcp_call(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "fallback.db")
+    task = db.create_task(repo_path=str(tmp_path), goal="Fallback test")
+    db.update_task_status(task.id, TaskStatus.CODING)
+    db.increment_iteration(task.id)
+
+    payload = {
+        "summary": "Implemented feature and ran pytest",
+        "files_changed": ["src/app.py", "tests/test_app.py"],
+        "test_output_tail": "3 passed in 0.12s",
+        "blockers": "",
+    }
+    run_result = AgyRunResult(
+        success=True,
+        returncode=0,
+        stdout=json.dumps(payload),
+        stderr="",
+        parsed_json=payload,
+    )
+
+    report = ensure_work_report(
+        db=db,
+        task_id=task.id,
+        expected_iteration=1,
+        run_result=run_result,
+    )
+    assert report is not None
+    assert run_result.fallback_report_recorded is True
+    assert "Implemented feature" in report.summary
+    assert report.files_changed == ["src/app.py", "tests/test_app.py"]
+    assert db.get_task(task.id).status == TaskStatus.REVIEWING
+
