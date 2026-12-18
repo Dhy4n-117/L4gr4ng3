@@ -689,3 +689,192 @@ def test_loop_uses_fallback_report_when_agy_omits_submit_work_report(
     assert reports[0].summary.startswith("[Fallback report from agy stdout]")
 
 
+# ---------------------------------------------------------------------------
+# CLI integration tests (start, status, and human resume flow)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_status_lists_tasks_and_displays_task_details(tmp_path: Path) -> None:
+    db_file = tmp_path / "cli_status.db"
+    db = Database(db_file)
+    task = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Inspect status via CLI",
+        constraints=["No third-party ORM"],
+        max_iterations=3,
+    )
+    db.update_task_status(task.id, TaskStatus.CODING)
+    db.increment_iteration(task.id)
+    db.add_work_report(
+        task_id=task.id,
+        summary="Added initial module",
+        files_changed=["mod.py"],
+        test_output_tail="1 passed",
+        transition_to_reviewing=True,
+    )
+
+    runner = CliRunner()
+
+    list_res = runner.invoke(lagrange_cli.app, ["status", "--db", str(db_file)])
+    assert list_res.exit_code == 0
+    assert task.id in list_res.stdout
+    assert "REVIEWING" in list_res.stdout
+
+    detail_res = runner.invoke(
+        lagrange_cli.app, ["status", task.id, "--db", str(db_file)]
+    )
+    assert detail_res.exit_code == 0
+    assert "Inspect status via CLI" in detail_res.stdout
+    assert "Added initial module" in detail_res.stdout
+    assert "1 / 3" in detail_res.stdout
+
+
+def test_cli_start_creates_task_and_runs_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_file = tmp_path / "cli_start.db"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    def _fake_loop(
+        task_id: str,
+        db: Database,
+        mcp_host: str | None = None,
+        mcp_port: int | None = None,
+        output_fn: Any = print,
+    ) -> Any:
+        db.update_task_status(task_id, TaskStatus.CODING)
+        db.increment_iteration(task_id)
+        db.add_work_report(
+            task_id=task_id,
+            summary="Done",
+            files_changed=["a.py"],
+            transition_to_reviewing=True,
+        )
+        done_task = db.update_task_status(task_id, TaskStatus.DONE)
+        output_fn(f"Task {task_id} completed.")
+        return SimpleNamespace(task=done_task, pause_reason="", summary="completed")
+
+    monkeypatch.setattr(lagrange_cli, "run_task_loop", _fake_loop)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        lagrange_cli.app,
+        [
+            "start",
+            "--repo",
+            str(repo_dir),
+            "--goal",
+            "Create CLI start test",
+            "--max-iter",
+            "2",
+            "--constraint",
+            "Keep pure Python",
+            "--db",
+            str(db_file),
+        ],
+    )
+    assert res.exit_code == 0
+    assert "Created task" in res.stdout
+
+    db = Database(db_file)
+    tasks = db.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0].status == TaskStatus.DONE
+    assert tasks[0].constraints == ["Keep pure Python"]
+    assert tasks[0].max_iterations == 2
+
+
+def test_cli_resume_injects_human_feedback_extends_quota_and_completes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_file = tmp_path / "cli_resume.db"
+    db = Database(db_file)
+    task = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Recover paused task",
+        max_iterations=1,
+    )
+    # Simulate task paused at quota cap (iteration == max_iterations == 1)
+    db.update_task_status(task.id, TaskStatus.CODING)
+    db.increment_iteration(task.id)
+    db.add_work_report(
+        task_id=task.id,
+        summary="Hit blocker on iter 1",
+        blockers="Missing env flag",
+        transition_to_reviewing=True,
+    )
+    db.update_task_status(
+        task.id,
+        TaskStatus.PAUSED_FOR_HUMAN,
+        reason=MAX_ITERATIONS_REASON,
+    )
+
+    planner = GeminiPlanner(
+        client=_make_fake_client(
+            [
+                PlannerOutput(
+                    action=PlannerAction.CONTINUE,
+                    next_instruction="Apply human guidance and rerun pytest.",
+                    rationale="Human provided missing configuration detail.",
+                ),
+                PlannerOutput(
+                    action=PlannerAction.APPROVE,
+                    next_instruction="",
+                    rationale="Tests pass after applying human guidance.",
+                ),
+            ]
+        )
+    )
+
+    def _mock_agy(repo_path: str, task_id: str) -> AgyRunResult:
+        db.add_work_report(
+            task_id=task_id,
+            summary="Applied human guidance, all tests green",
+            files_changed=["config.py"],
+            test_output_tail="5 passed",
+            blockers="",
+            transition_to_reviewing=True,
+        )
+        return AgyRunResult(success=True, returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(
+        lagrange_cli,
+        "run_task_loop",
+        lambda task_id, db, mcp_host=None, mcp_port=None, output_fn=print: run_task_loop(
+            task_id=task_id,
+            db=db,
+            planner=planner,
+            runner_fn=_mock_agy,
+            health_check_fn=lambda _h, _p: True,
+            output_fn=output_fn,
+        ),
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(
+        lagrange_cli.app,
+        [
+            "resume",
+            task.id,
+            "--feedback",
+            "Set TEST_MODE=1 in config fixture",
+            "--db",
+            str(db_file),
+        ],
+    )
+    assert res.exit_code == 0
+    assert "Extended max_iterations" in res.stdout
+
+    final_task = db.get_task(task.id)
+    assert final_task.status == TaskStatus.DONE
+    assert final_task.max_iterations == 2
+    assert final_task.iteration == 2
+
+    human_notes = [
+        d.note for d in db.get_decisions(task.id) if d.author == DecisionAuthor.HUMAN
+    ]
+    assert any("Set TEST_MODE=1 in config fixture" in note for note in human_notes)
+
+
+
