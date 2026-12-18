@@ -105,7 +105,7 @@ All status mutations pass through `validate_transition` inside a `BEGIN IMMEDIAT
 
 ### Current status
 
-Phases 1 through 4 are implemented (data models, WAL SQLite store, Streamable HTTP MCP broker, Gemini structured planner, headless `agy` runner, continuous state-machine loop with guardrails, and Typer CLI). Phase 5 (mocked end-to-end loop tests in `tests/test_loop.py`) is next.
+All five phases are complete and verified under `pytest`: data models, WAL-mode SQLite persistence, Streamable HTTP MCP broker, Gemini structured planner with `429` exponential backoff, headless `agy` subprocess runner with fallback reporting, continuous orchestration loop with quota and duplicate-error guardrails, Typer CLI (`server`, `start`, `status`, `resume`), and mocked end-to-end test coverage.
 
 ## Setup
 
@@ -209,6 +209,12 @@ If the task paused because `iteration >= max_iterations`, `resume` automatically
 pytest -v
 ```
 
+Test suites run completely offline with mocked Gemini API responses and mocked `agy` subprocess invocations:
+
+- `tests/test_db.py`: WAL journal mode verification, CRUD operations, exhaustive allowed/disallowed state-transition matrix, constraint deduplication, and 30-line / 2000-character output truncation.
+- `tests/test_mcp_tools.py`: MCP tool registration, end-to-end tool invocations with live `git diff --stat` capture, invalid transition `ToolError` rejection, and `/health` ASGI route checks.
+- `tests/test_loop.py`: Gemini structured JSON schema validation, `429` exponential backoff retry and exhaustion, `agy` missing-binary/timeout/non-zero exit handling, stdout fallback work reports, MCP reachability probes, hard quota cap enforcement, duplicate error fingerprinting, and CLI `start`/`status`/`resume` flows.
+
 ## Project layout
 
 ```text
@@ -230,6 +236,7 @@ pytest -v
 |   |-- agy_runner.py      # Headless agy subprocess wrapper + fallback parser
 |   `-- loop.py            # State machine loop, MCP probe, quota & duplicate guards
 `-- tests/
-    |-- test_db.py
-    `-- test_mcp_tools.py
+    |-- test_db.py         # SQLite WAL persistence & state transition tests
+    |-- test_mcp_tools.py  # Local MCP tool & Streamable HTTP route tests
+    `-- test_loop.py       # Mocked planner, agy runner, loop & CLI tests
 ```
