@@ -310,3 +310,382 @@ def test_ensure_work_report_records_fallback_when_agy_forgets_mcp_call(
     assert report.files_changed == ["src/app.py", "tests/test_app.py"]
     assert db.get_task(task.id).status == TaskStatus.REVIEWING
 
+
+# ---------------------------------------------------------------------------
+# MCP reachability and end-to-end orchestration loop tests
+# ---------------------------------------------------------------------------
+
+
+def test_verify_mcp_server_reachable_probes_health_and_errors_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeClient:
+        def __init__(self, responses: dict[str, Any]) -> None:
+            self._responses = responses
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def get(self, url: str) -> Any:
+            target = self._responses[url]
+            if isinstance(target, Exception):
+                raise target
+            return SimpleNamespace(status_code=target)
+
+    # 1. /health returns 200
+    monkeypatch.setattr(
+        "orchestrator.loop.httpx.Client",
+        lambda **_kw: _FakeClient({"http://127.0.0.1:8765/health": 200}),
+    )
+    assert verify_mcp_server_reachable("127.0.0.1", 8765) is True
+
+    # 2. /health 404, /mcp returns 405 -> server is bound and reachable
+    monkeypatch.setattr(
+        "orchestrator.loop.httpx.Client",
+        lambda **_kw: _FakeClient(
+            {
+                "http://127.0.0.1:8765/health": 404,
+                "http://127.0.0.1:8765/mcp": 405,
+            }
+        ),
+    )
+    assert verify_mcp_server_reachable("127.0.0.1", 8765) is True
+
+    # 3. Connection error raises MCPServerUnreachableError
+    monkeypatch.setattr(
+        "orchestrator.loop.httpx.Client",
+        lambda **_kw: _FakeClient(
+            {"http://127.0.0.1:8765/health": httpx.ConnectError("connection refused")}
+        ),
+    )
+    with pytest.raises(MCPServerUnreachableError, match="127.0.0.1:8765"):
+        verify_mcp_server_reachable("127.0.0.1", 8765)
+
+
+def test_loop_end_to_end_happy_path_multi_iteration(tmp_path: Path) -> None:
+    db = Database(tmp_path / "e2e.db")
+    task = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Build math utility with unit tests",
+        max_iterations=3,
+    )
+
+    fake_client = _make_fake_client(
+        [
+            # Initial PLANNING
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Create math_utils.py with add() and tests.",
+                rationale="Start with core function and baseline tests.",
+                new_constraints=["Type-annotate all public functions"],
+            ),
+            # REVIEWING iter 1 -> request one more refinement
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Add zero-division test case to test_math_utils.py.",
+                rationale="Core tests pass; edge-case coverage is missing.",
+                new_constraints=["Avoid external dependencies"],
+            ),
+            # REVIEWING iter 2 -> APPROVE
+            PlannerOutput(
+                action=PlannerAction.APPROVE,
+                next_instruction="",
+                rationale="All acceptance criteria and edge-case tests pass.",
+            ),
+        ]
+    )
+    planner = GeminiPlanner(client=fake_client)
+    coder_calls: list[int] = []
+
+    def _mock_agy(repo_path: str, task_id: str) -> AgyRunResult:
+        current = db.get_task(task_id)
+        coder_calls.append(current.iteration)
+        db.add_work_report(
+            task_id=task_id,
+            summary=f"Completed coding pass {current.iteration}",
+            files_changed=["math_utils.py", "tests/test_math_utils.py"],
+            git_diff_stat=" math_utils.py | 10 ++++++++++",
+            test_output_tail=f"iter {current.iteration}: 2 passed",
+            blockers="",
+            transition_to_reviewing=True,
+        )
+        return AgyRunResult(success=True, returncode=0, stdout='{"ok": true}', stderr="")
+
+    output_lines: list[str] = []
+    result = run_task_loop(
+        task_id=task.id,
+        db=db,
+        planner=planner,
+        runner_fn=_mock_agy,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=output_lines.append,
+    )
+
+    assert result.task.status == TaskStatus.DONE
+    assert result.task.iteration == 2
+    assert coder_calls == [1, 2]
+    assert result.task.constraints == [
+        "Type-annotate all public functions",
+        "Avoid external dependencies",
+    ]
+    assert len(db.get_work_reports(task.id)) == 2
+    assert any("completed cleanly" in line for line in output_lines)
+
+
+def test_loop_enforces_hard_quota_cap_and_allows_final_iter_approval(
+    tmp_path: Path,
+) -> None:
+    # Case A: max_iterations=2, Gemini keeps asking CONTINUE -> pauses after iter 2
+    db = Database(tmp_path / "quota.db")
+    task = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Iterative task hitting quota cap",
+        max_iterations=2,
+    )
+    fake_client = _make_fake_client(
+        [
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Step 1",
+                rationale="First pass.",
+            ),
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Step 2",
+                rationale="Second pass.",
+            ),
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Step 3 (should not execute automatically)",
+                rationale="Still needs one more pass.",
+            ),
+        ]
+    )
+    planner = GeminiPlanner(client=fake_client)
+    coder_runs = 0
+
+    def _mock_agy(repo_path: str, task_id: str) -> AgyRunResult:
+        nonlocal coder_runs
+        coder_runs += 1
+        db.add_work_report(
+            task_id=task_id,
+            summary=f"Pass {coder_runs}",
+            files_changed=["app.py"],
+            test_output_tail=f"1 failed in pass {coder_runs}",
+            blockers=f"Distinct issue #{coder_runs}",
+            transition_to_reviewing=True,
+        )
+        return AgyRunResult(success=True, returncode=0, stdout="{}", stderr="")
+
+    captured: list[str] = []
+    result = run_task_loop(
+        task_id=task.id,
+        db=db,
+        planner=planner,
+        runner_fn=_mock_agy,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=captured.append,
+    )
+
+    assert result.task.status == TaskStatus.PAUSED_FOR_HUMAN
+    assert result.task.iteration == 2
+    assert coder_runs == 2
+    assert result.pause_reason == MAX_ITERATIONS_REASON
+    assert any(MAX_ITERATIONS_REASON in line for line in captured)
+
+    # Case B: max_iterations=1 can still reach DONE when Gemini approves iteration 1
+    task_single = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Single-shot task",
+        max_iterations=1,
+    )
+    planner_single = GeminiPlanner(
+        client=_make_fake_client(
+            [
+                PlannerOutput(
+                    action=PlannerAction.CONTINUE,
+                    next_instruction="Fix typo",
+                    rationale="Single quick edit.",
+                ),
+                PlannerOutput(
+                    action=PlannerAction.APPROVE,
+                    next_instruction="",
+                    rationale="Verified clean.",
+                ),
+            ]
+        )
+    )
+    result_single = run_task_loop(
+        task_id=task_single.id,
+        db=db,
+        planner=planner_single,
+        runner_fn=_mock_agy,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=lambda _s: None,
+    )
+    assert result_single.task.status == TaskStatus.DONE
+    assert result_single.task.iteration == 1
+
+
+def test_loop_breaks_immediately_on_duplicate_blocker(tmp_path: Path) -> None:
+    db = Database(tmp_path / "dup.db")
+    task = db.create_task(
+        repo_path=str(tmp_path),
+        goal="Fix broken DB migration",
+        max_iterations=5,
+    )
+
+    fake_client = _make_fake_client(
+        [
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Run migration script.",
+                rationale="Attempt migration.",
+            ),
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Retry migration with fallback flag.",
+                rationale="Try alternate flag.",
+            ),
+            # Should never be called because duplicate blocker triggers before REVIEWING iter 2
+            PlannerOutput(
+                action=PlannerAction.CONTINUE,
+                next_instruction="Should not be reached",
+                rationale="Should not be reached",
+            ),
+        ]
+    )
+    planner = GeminiPlanner(client=fake_client)
+    runs = 0
+
+    def _mock_agy_same_blocker(repo_path: str, task_id: str) -> AgyRunResult:
+        nonlocal runs
+        runs += 1
+        db.add_work_report(
+            task_id=task_id,
+            summary=f"Attempt {runs} failed",
+            files_changed=["migrations.py"],
+            blockers="PermissionError:   /etc/protected.conf denied",
+            transition_to_reviewing=True,
+        )
+        return AgyRunResult(success=True, returncode=0, stdout="{}", stderr="")
+
+    result = run_task_loop(
+        task_id=task.id,
+        db=db,
+        planner=planner,
+        runner_fn=_mock_agy_same_blocker,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=lambda _s: None,
+    )
+
+    assert result.task.status == TaskStatus.PAUSED_FOR_HUMAN
+    assert runs == 2
+    assert "Duplicate error signature" in result.pause_reason
+    # Planner was only called twice (initial PLANNING + REVIEWING iter 1), not after duplicate
+    assert fake_client.models.generate_content.call_count == 2
+
+
+def test_duplicate_detection_also_matches_test_output_tail_errors(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "dup_tail.db")
+    task = db.create_task(repo_path=str(tmp_path), goal="Tail fingerprint test")
+    db.update_task_status(task.id, TaskStatus.CODING)
+
+    db.increment_iteration(task.id)
+    r1 = db.add_work_report(
+        task_id=task.id,
+        summary="Iter 1",
+        test_output_tail="tests/test_x.py:12: AssertionError: expected 200 got 500\nFAILED tests/test_x.py::test_api",
+        blockers="",
+    )
+    db.increment_iteration(task.id)
+    r2 = db.add_work_report(
+        task_id=task.id,
+        summary="Iter 2",
+        test_output_tail="tests/test_x.py:12: AssertionError: expected 200 got 500\nFAILED tests/test_x.py::test_api",
+        blockers="",
+    )
+    assert extract_error_signature(r1) == extract_error_signature(r2)
+    assert detect_duplicate_blocker(db, task.id) is not None
+
+
+def test_loop_pauses_cleanly_on_429_exhaustion(tmp_path: Path) -> None:
+    db = Database(tmp_path / "rate_limit.db")
+    task = db.create_task(repo_path=str(tmp_path), goal="Rate limit pause test")
+
+    fake_client = _make_fake_client(
+        [_FakeRateLimitError(), _FakeRateLimitError(), _FakeRateLimitError(), _FakeRateLimitError()]
+    )
+    planner = GeminiPlanner(
+        client=fake_client,
+        max_retries=3,
+        base_backoff_seconds=0.0,
+        sleep_fn=lambda _s: None,
+    )
+
+    result = run_task_loop(
+        task_id=task.id,
+        db=db,
+        planner=planner,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=lambda _s: None,
+    )
+
+    assert result.task.status == TaskStatus.PAUSED_FOR_HUMAN
+    assert "429" in result.pause_reason
+
+
+def test_loop_uses_fallback_report_when_agy_omits_submit_work_report(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "loop_fallback.db")
+    task = db.create_task(repo_path=str(tmp_path), goal="Fallback inside loop")
+
+    planner = GeminiPlanner(
+        client=_make_fake_client(
+            [
+                PlannerOutput(
+                    action=PlannerAction.CONTINUE,
+                    next_instruction="Update README",
+                    rationale="Single documentation tweak.",
+                ),
+                PlannerOutput(
+                    action=PlannerAction.APPROVE,
+                    next_instruction="",
+                    rationale="Fallback report confirms completion.",
+                ),
+            ]
+        )
+    )
+
+    def _agy_without_mcp_submit(repo_path: str, task_id: str) -> AgyRunResult:
+        # Exits cleanly with JSON stdout, but deliberately skips submit_work_report
+        payload = {"summary": "Updated README cleanly", "files_changed": ["README.md"]}
+        return AgyRunResult(
+            success=True,
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+            parsed_json=payload,
+        )
+
+    result = run_task_loop(
+        task_id=task.id,
+        db=db,
+        planner=planner,
+        runner_fn=_agy_without_mcp_submit,
+        health_check_fn=lambda _h, _p: True,
+        output_fn=lambda _s: None,
+    )
+
+    assert result.task.status == TaskStatus.DONE
+    reports = db.get_work_reports(task.id)
+    assert len(reports) == 1
+    assert reports[0].summary.startswith("[Fallback report from agy stdout]")
+
+
